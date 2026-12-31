@@ -63,13 +63,18 @@ static void panelTiming(uint32_t t[NVK5_TIMING_WORDS], unsigned head = 0)
             if (OSNumber *n = OSDynamicCast(OSNumber, o)) *dst[k] = n->unsigned32BitValue();
             OSSafeReleaseNULL(o);
         }
+        // The desktop cadence keeps the stock mode table; the link's timing is what the panel is scanned at.
+        if (head == 0) if (OSObject *o = fb->copyProperty("WJScanMilliHz")) {
+            if (OSNumber *n = OSDynamicCast(OSNumber, o)) if (n->unsigned32BitValue()) mhz = n->unsigned32BitValue();
+            o->release();
+        }
     }
     // the totals and refresh PhxAMDFB read off the display engine; CVT-RB (48/32/80 horizontal, 3/6/37 vertical) otherwise
     const uint32_t htot = ht > w ? ht : w + 160, vtot = vt > h ? vt : h + 46;
     bzero(t, NVK5_TIMING_WORDS * sizeof(uint32_t));
     t[NVK5_T_TAG] = NVK5_TIMING_TAG;
     t[NVK5_T_HVIS] = w; t[NVK5_T_HSS] = w + 48; t[NVK5_T_HSE] = w + 80; t[NVK5_T_HTOT] = htot;
-    t[NVK5_T_VVIS] = h; t[NVK5_T_VSS] = h + 3; t[NVK5_T_VSE] = h + 9; t[NVK5_T_VTOT] = vtot;
+    t[NVK5_T_VVIS] = h; t[NVK5_T_VSS] = h + 3; t[NVK5_T_VSE] = t[NVK5_T_VSS] + 6; t[NVK5_T_VTOT] = vtot;
     t[NVK5_T_PCLK] = (uint32_t)((uint64_t)htot * vtot * mhz / 1000);
     t[NVK5_T_REFRESH_MHZ] = mhz; t[NVK5_T_HSYNCPOS] = 1; t[NVK5_T_VSYNCPOS] = 0;
 }

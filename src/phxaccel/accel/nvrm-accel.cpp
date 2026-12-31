@@ -995,6 +995,7 @@ public:
 static int    gNvIop = 0;
 static SInt64 gCntIopOk, gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf, gCntIopBlank;
 static SInt64 gCntIopOkHead[kNvMaxFB];
+SInt64 wjSubmitted() { return __atomic_load_n(&gCntIopOkHead[0], __ATOMIC_RELAXED); }
 #define NVIOP_LOG_MAX 40
 static unsigned gIopLogs = 0;
 #define NVIOPLOG(fmt, ...) do { if (gIopLogs < NVIOP_LOG_MAX) { gIopLogs++; ALOG("iop: " fmt, ##__VA_ARGS__); } } while (0)
@@ -1040,6 +1041,10 @@ IOReturn NVDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *)
 }
 
 static bool nvAccelIopAsyncBusy(const void *pipe);
+#include "wj_policy.h"
+extern bool gWJBurst,gWJPace;
+extern SInt64 gWJBatch,gWJChanged,gWJSamples,gWJTimeout,gWJOver,gWJCopyUs;
+static uint64_t gWJPrevHash;
 static int gIopBench;   // debug.nvaccel_iop_bench: 1 = time a read-only pass over the next copied frame's source
 static SInt64 gIopReadUs, gIopCopyUs, gIopCopyUsMax, gIopCopyUsSum;
 // The present cadence against the panel's (PhxFB's VBL tick, phxfb.cpp): gaps between copied frames of about one
@@ -1111,12 +1116,32 @@ static void nvIopRowSSE(const void *src, void *dst, unsigned long bytes, bool l1
 // accelerator re-checks on each VBL interrupt while a transaction is pending; past two refreshes the frame completes
 // regardless (debug.nvaccel_iop_vsync, 0 = complete at once).
 extern volatile uint64_t gPhxVblSeq[];
+int wjFlipBegin(IOService *fb,uint32_t w,uint32_t h,void **kva,uint32_t *pitch,int *slot,uint32_t *gen);   // phxfb.cpp
+bool wjFlipEnd(IOService *fb,int slot,uint32_t gen);
+bool wjFlipDone(IOService *fb);
+static uint64_t gWJEntrySeq;         // the tick count when that frame was handed over, before its GPU wait and copy
+SInt64 gWJEarly;                     // completed on a tick although the flip had not latched (GPU wait + copy crossed a refresh)
+static volatile bool gWJFlight;      // head 0's last frame was flipped to: it completes when the scan-out has it
 static int gIopVsync = 0;   // phxboot turns it on once the panel is armed
 static SInt64 gCntIopVsyncWaits, gCntIopVsyncLate;
 bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 {
     if (gNvIop == 0 || nvAccelIopAsyncBusy(this)) return false;
     unsigned head = 0;
+    if (gWJFlight && NVAccel::gAccel) {
+        IOService *fb = NVAccel::gAccel->pipeFramebuffer(this, &head);
+        if (fb && !head) {
+            if (!wjFlipDone(fb)) {
+                // A frame whose GPU wait and copy ran over a refresh would otherwise wait for one more, and WindowServer
+                // settles at half the rate (upstream PR 85 measured exactly that). There is a third surface: let it go on.
+                if (__atomic_load_n(&gPhxVblSeq[0], __ATOMIC_ACQUIRE) == gWJEntrySeq) { OSAddAtomic64(1, &gCntIopVsyncWaits); return false; }
+                OSAddAtomic64(1, &gWJEarly);
+            }
+            gWJFlight = false; fIopVblSeq = 0;
+            return true;
+        }
+        head = 0;
+    }
     if (!gIopVsync || !fIopVblSeq || !NVAccel::gAccel || !NVAccel::gAccel->pipeFramebuffer(this, &head) || !gPhxFrameAbs[head]) return true;
     if (__atomic_load_n(&gPhxVblSeq[head], __ATOMIC_ACQUIRE) != fIopVblSeq) { fIopVblSeq = 0; return true; }
     if (mach_absolute_time() - gIopLastAbs[head] > 2 * gPhxFrameAbs[head]) { OSAddAtomic64(1, &gCntIopVsyncLate); fIopVblSeq = 0; return true; }
@@ -1141,6 +1166,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     IOSurface *s  = txn->getPlaneIOSurface(0, 0);
     OSObject  *ro = txn->getPlaneResource(0, 0);
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
+    const uint64_t entrySeq = __atomic_load_n(&gPhxVblSeq[head], __ATOMIC_ACQUIRE);
 
     const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, l10r = false;
     NVResource *res = OSDynamicCast(NVResource, ro);
@@ -1173,7 +1199,11 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         // stale, one-colour buffer on the panel every other frame: full-screen flicker, 5 of 40 flicker recordings
         // (1.13-1.14.1), nvaccel_iop_blank about half of every copied frame, never on machines whose frames all flip.
         // Such a frame now keeps the previous picture on the panel instead.
-        nvSurfWaitReady(s->getSurfaceID());   // a copied frame is read here, so its GPU work must be done first
+        // Do not consume an incomplete surface after a GPU-wait timeout in the lab.
+        if(!nvSurfWaitReady(s->getSurfaceID()) && !head && __atomic_load_n(&gWJPace,__ATOMIC_ACQUIRE)){
+            OSAddAtomic64(1,&gWJTimeout);
+            return kIOReturnSuccess;
+        }
         if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
         const unsigned fmt = s->getPixelFormat();
         // WindowServer moves the display surface to 10-bit 'l10r' (ARGB2101010) once colour management is up; the panel
@@ -1201,6 +1231,18 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
 
     nvAccelIopHome(fb, head);
+    int slot = -1; uint32_t slotGen = 0;
+    if (!head) {
+        void *kva = nullptr; uint32_t row = 0;
+        const int f = wjFlipBegin(fb, w, h, &kva, &row, &slot, &slotGen);
+        if (f == 2) return kIOReturnSuccess;     // the flip test owns the panel for two seconds
+        if (f == 1 && kva && row >= 4 * w) { q.kva = kva; q.pitch = row; }
+        else {
+            slot = -1;
+            if (f && (a->askFramebufferForScanout(&q, fb) != kIOReturnSuccess || !q.kva || q.pitch < 4 || w != q.width || h != q.height))
+                NVIOP_FAIL(kIOReturnNotReady, "the scan-out changed under this frame");
+        }
+    }
     const unsigned words = (((pitch < q.pitch) ? pitch : q.pitch) & ~3u) / 4;
     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
     volatile unsigned int *d = (volatile unsigned int *)q.kva;
@@ -1230,7 +1272,16 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // DRAM under it, in stripes (2026-10-20). Through the BAR (uncached) they behave as plain stores.
     const bool wide = ((((uintptr_t)src | (uintptr_t)d) & 7) == 0) && !(spr & 1) && !(dpr & 1);
     const bool sse = gIopSse && ((((uintptr_t)src | (uintptr_t)d) & 15) == 0) && !(spr & 3) && !(dpr & 3);
-    for (unsigned y = 0; y < (gIopSkipCopy ? 0u : h); y++) {
+    const bool skip=gIopSkipCopy!=0;
+    const bool fast=__atomic_load_n(&gWJBurst,__ATOMIC_ACQUIRE);
+    const bool batch=wj::burst(fast,head,sse,skip,w,h,pitch,q.pitch,(uintptr_t)src,(uintptr_t)d);
+    if(batch) {
+        // Already checked geometry, mapping extents, format, producer completion and aliasing.
+        // Reuse the existing 64-byte SSE stream, with one save/restore instead of h pairs.
+        nvIopRowSSE((const void *)src,(void *)(uintptr_t)d,(unsigned long)pitch*h,l10r);
+        OSAddAtomic64(1,&gWJBatch);
+    }
+    for (unsigned y = 0; y < (skip||batch ? 0u : h); y++) {
         const volatile unsigned int *sp = src + (unsigned long)y * spr;
         volatile unsigned int *dp = d + (unsigned long)y * dpr;
         unsigned x = 0;
@@ -1261,22 +1312,42 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         }
     }
     __asm__ __volatile__("sfence" ::: "memory");   // the frame is in DRAM before the transaction completes
+    if (!head) {
+        const bool flight = slot >= 0 && !gIopSkipCopy && wjFlipEnd(fb, slot, slotGen);
+        gWJEntrySeq = entrySeq;
+        gWJFlight = flight;
+    }
     fIopVblSeq = __atomic_load_n(&gPhxVblSeq[head], __ATOMIC_ACQUIRE);
     {
         uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
         const SInt64 us = (SInt64)(ns / 1000);
+        if(!head&&!skip && (fast||__atomic_load_n(&gWJPace,__ATOMIC_ACQUIRE))){
+            OSAddAtomic64(us,&gWJCopyUs);
+            uint64_t budget=0;
+            absolutetime_to_nanoseconds(__atomic_load_n(&gPhxFrameAbs[0],__ATOMIC_ACQUIRE),&budget);
+            if(budget && ns>budget) OSAddAtomic64(1,&gWJOver);
+        }
         gIopCopyUs = us; OSAddAtomic64(us, &gIopCopyUsSum);
         if (us > gIopCopyUsMax) gIopCopyUsMax = us;
     }
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
     const SInt64 nh = OSAddAtomic64(1, &gCntIopOkHead[head]);
+    const bool measure=!head&&!skip&&(fast||__atomic_load_n(&gWJPace,__ATOMIC_ACQUIRE));
+    uint64_t fingerprint=14695981039346656037ull;
     unsigned nz = 0, varied = 0; const unsigned first = src[0] & 0xffffffu;
     for (unsigned i = 0; i < 8; i++) for (unsigned j = 0; j < 8; j++) {
         unsigned sx = (w * (2 * j + 1)) / 16; if (sx >= spr) sx = spr - 1;
         const unsigned v = src[(unsigned long)((h * (2 * i + 1)) / 16) * spr + sx] & 0xffffffu;
         if (v) nz++;
         if (v != first) varied++;
+        if(measure) fingerprint=(fingerprint^v)*1099511628211ull;
+    }
+    if(measure){
+        // Reuse exactly the 8x8 source samples already read by the blank-frame detector.
+        // Only a count leaves the driver. Neither a flip nor proof of a visible frame.
+        const auto prev=__atomic_exchange_n(&gWJPrevHash,fingerprint,__ATOMIC_RELAXED);
+        if(OSAddAtomic64(1,&gWJSamples)>0 && prev!=fingerprint) OSAddAtomic64(1,&gWJChanged);
     }
     if (!varied) OSAddAtomic64(1, &gCntIopBlank);
     if ((n <= 3 || n == 600 || nh == 0) && gIopK6Logs < 12) {

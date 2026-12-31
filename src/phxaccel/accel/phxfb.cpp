@@ -1,6 +1,6 @@
 // PhxFB: the 780M's display as an IOFramebuffer that PhxAccel (NMXAccel) composites for WindowServer.
 // Like NullMoth's NMIntelFB (phase 1), it takes over the mode the firmware (GOP) already lit, at boot in place of the
-// firmware framebuffer (IONDRV), and writes nothing to the display engine: the scan-out surface is the boot console's
+// firmware framebuffer (IONDRV), with the existing scaler and optional WJ test path: the scan-out surface is the boot console's
 // (IOPlatformExpert::getConsoleInfo), the accelerator's display pipe copies each finished frame into a write-combined CPU
 // mapping of it, and a timer at the panel's refresh (measured on the display engine, measureRefresh) stands in for the VBL
 // interrupt WindowServer paces an accelerated display on.
@@ -22,6 +22,48 @@
 #include <sys/sysctl.h>
 #include "nvrm_vram_abi.h"
 #include "nvrm_gpuva_abi.h"
+#include "wj_panel.h"
+#if defined(WJ_RATES)
+#include "wj_rate.h"
+#endif
+#include "wj_scan.h"
+#include "wj_layout.h"
+#include "wj_cadence.h"
+#include "wj_boot.h"
+extern SInt64 wjSubmitted();     // nvrm-accel.cpp: frames of head 0 handed over so far
+bool gWJBurst=false, gWJPace=false;
+static SInt64 gWJMissed=0;
+SInt64 gWJBatch=0;
+extern SInt64 gWJEarly;     // nvrm-accel.cpp
+SYSCTL_QUAD(_debug, OID_AUTO, phx_lab_batch, CTLFLAG_RD | CTLFLAG_LOCKED, &gWJBatch, "SSE copies in one span");
+SInt64 gWJChanged=0;
+SYSCTL_QUAD(_debug, OID_AUTO, phx_lab_changed, CTLFLAG_RD | CTLFLAG_LOCKED, &gWJChanged, "successive source sample differences, not visible frames");
+SInt64 gWJSamples=0;
+SYSCTL_QUAD(_debug, OID_AUTO, phx_lab_samples, CTLFLAG_RD | CTLFLAG_LOCKED, &gWJSamples, "actual panel copy passes sampled");
+SInt64 gWJTimeout=0;
+SYSCTL_QUAD(_debug, OID_AUTO, phx_lab_timeout, CTLFLAG_RD | CTLFLAG_LOCKED, &gWJTimeout, "incomplete surfaces kept off the panel");
+SInt64 gWJOver=0;
+SYSCTL_QUAD(_debug, OID_AUTO, phx_lab_over, CTLFLAG_RD | CTLFLAG_LOCKED, &gWJOver, "panel copies exceeding the VBL budget");
+SInt64 gWJCopyUs=0;
+SYSCTL_QUAD(_debug, OID_AUTO, phx_lab_copy_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gWJCopyUs, "time spent copying the panel, us");
+
+SYSCTL_QUAD(_debug, OID_AUTO, phx_lab_missed, CTLFLAG_RD | CTLFLAG_LOCKED, &gWJMissed, "elapsed VBL deadlines skipped by full-rate timer");
+static int sysctl_phx_flip SYSCTL_HANDLER_ARGS;
+static int sysctl_phx_scan SYSCTL_HANDLER_ARGS;
+static int sysctl_phx_cadence SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phx_cadence, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_phx_cadence, "I",
+            "desktop frame ticks per second, the panel keeps scanning at 120: write 120, 60 or 0 (automatic)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_flip, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_phx_flip, "I",
+            "when armed: 1 = frames go to a surface that is not scanned and are flipped to, for 120 s unless repeated; 0 = the stock single surface; 2 = flip test without WindowServer");
+SYSCTL_PROC(_debug, OID_AUTO, phx_scan, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_phx_scan, "I",
+            "N = record the output checksum of every scanned frame for N seconds (at most 20), 0 = stop");
+SYSCTL_PROC(_debug, OID_AUTO, phx_scan_data, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 1, sysctl_phx_scan, "S,wj_scan", "the last recording");
+SYSCTL_PROC(_debug, OID_AUTO, phx_present, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 2, sysctl_phx_scan, "S,wj_stats", "scan, tick, submission and latch counters in one read");
+#if defined(WJ_RATES)
+static int sysctl_phx_rates SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phx_rates, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, 0, 0, sysctl_phx_rates, "I",
+            "60 Hz on the panel: 11 = the session has begun, 120 = the panel back to 120 now, 4 = do not offer it any more, 5 = offer it again from the next boot");
+#endif
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -52,7 +94,13 @@ SYSCTL_INT(_debug, OID_AUTO, phxfb_vbl_staged, CTLFLAG_RW | CTLFLAG_LOCKED, &gVb
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_n, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblN, "VBL ticks fired");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_late_us_sum, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblLateUsSum, "microseconds the VBL ticks fired past their deadlines, summed");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_late_us_max, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblLateUsMax, "the latest VBL tick, microseconds past its deadline (writable: 0 restarts it)");
-static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged, &sysctl__debug_phxfb_vbl_n,
+static struct sysctl_oid *const kFbOids[] = {
+    &sysctl__debug_phx_cadence, &sysctl__debug_phx_flip, &sysctl__debug_phx_scan, &sysctl__debug_phx_scan_data, &sysctl__debug_phx_present,
+    &sysctl__debug_phx_lab_batch, &sysctl__debug_phx_lab_changed, &sysctl__debug_phx_lab_samples, &sysctl__debug_phx_lab_timeout, &sysctl__debug_phx_lab_over, &sysctl__debug_phx_lab_copy_us,
+#if defined(WJ_RATES)
+                                              &sysctl__debug_phx_rates,
+#endif
+                                              &sysctl__debug_phx_lab_missed, &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged, &sysctl__debug_phxfb_vbl_n,
                                               &sysctl__debug_phxfb_vbl_late_us_sum, &sysctl__debug_phxfb_vbl_late_us_max };
 
 // The panel's backlight is the display block's PWM (DCN 3.1.4 PWRSEQ0, segment 2 base 0x34c0): ACPI's _BCM only asks the
@@ -65,6 +113,9 @@ enum : uint32_t { kBlCntl = 0x34c0 + 0x2f19, kBlPeriod = 0x34c0 + 0x2f1b, kBlLoc
 static constexpr uint32_t kBlSeqs[] = { 0, 0x2f85 - 0x2f19 };
 static constexpr uint32_t kBlMax = 1024;   // the brightness parameter's range
 class PhxAMDFB;
+static int takeLabArming();
+static int ratesRead(char *out, unsigned size);
+static bool ratesWrite(const char *word);
 static bool gFbSelfHead2();
 static IOService *phxBacklightCreate(PhxAMDFB *fb);
 static PhxAMDFB *gPhxPanel;   // head 0
@@ -277,9 +328,21 @@ class PhxAMDFB : public IOFramebuffer {
             const IOFBInterruptProc proc = __atomic_load_n(&q.proc, __ATOMIC_ACQUIRE);
             if (proc) proc(q.target, q.ref);
         }
-        uint64_t period; nanoseconds_to_absolutetime(me->fFrameNs, &period);
+        uint64_t period; nanoseconds_to_absolutetime(__atomic_load_n(&me->fFrameNs,__ATOMIC_ACQUIRE), &period);
         const uint64_t now = mach_absolute_time();
-        me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
+        if(!hd && me->fPace) {
+            uint64_t missed=0;
+            const int want=__atomic_exchange_n(&me->fCadWant,-1,__ATOMIC_ACQ_REL);
+            if(want>=0){ if(want) me->fCad.manual(120u/uint32_t(want)); else me->fCad.start(); me->cadenceApply(); }
+            uint64_t nowNs; absolutetime_to_nanoseconds(at,&nowNs);
+            me->cadenceTick(nowNs,wjSubmitted());
+            nanoseconds_to_absolutetime(__atomic_load_n(&me->fFrameNs,__ATOMIC_ACQUIRE),&period);
+            const uint64_t lockNs=me->tickFromScan(missed);
+            if(lockNs){ uint64_t d; nanoseconds_to_absolutetime(lockNs,&d); me->fVblNext=now+d; }
+            else me->fVblNext=wj::nextTick(due,now,period,missed);
+            if(!me->fVblNext) me->fVblNext=now+period;
+            if(missed) OSAddAtomic64((SInt64)missed,&gWJMissed);
+        }else me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
         uint64_t lead; nanoseconds_to_absolutetime(1500000, &lead);
         thread_call_enter_delayed(me->fVblTimer, gVblStaged ? me->fVblNext - lead : me->fVblNext);
     }
@@ -310,26 +373,22 @@ class PhxAMDFB : public IOFramebuffer {
     // The firmware lit the panel at its native refresh, which the VBL timer and the mode must report: they said 60 Hz while
     // the panel scanned at 120 (OTG frame counter: 392 frames in 3.28 s), and WindowServer composited at 60 fps (2026-10-20).
     // Read-only: OTG0's H/V totals (DCN 3.1.4: segment 2 base 0x34c0 + 0x1b2a / 0x1b2f) and its frame counter (+0x1b4c)
-    // over ~200 ms, snapped to a standard rate when within 2 %.
+    // between two of its changes ~200 ms apart (wj::rateByEdges says why), snapped to a standard rate when within 2 %.
     void measureRefresh() {
         IOMemoryMap *mm = fPCI ? fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5) : nullptr;
         if (!mm || mm->getLength() < 0x5100u * 4) { OSSafeReleaseNULL(mm); PFBLOG("refresh: no MMIO view, 60 Hz assumed"); return; }
         volatile uint32_t *r = (volatile uint32_t *)mm->getVirtualAddress();
         const uint32_t ctl = r[0x34c0 + 0x1b41], ht = r[0x34c0 + 0x1b2a] + 1, vt = r[0x34c0 + 0x1b2f] + 1;
-        const uint32_t c0 = r[0x34c0 + 0x1b4c] & 0xffffff; const uint64_t t0 = mach_absolute_time();
-        IOSleep(200);
-        const uint32_t c1 = r[0x34c0 + 0x1b4c] & 0xffffff; const uint64_t t1 = mach_absolute_time();
+        uint32_t frames = 0; WJBus io{r};
+        uint32_t mhz = (ctl & 1) ? wj::rateByEdges(io, frames) : 0;
         mm->release();
-        uint64_t ns; absolutetime_to_nanoseconds(t1 - t0, &ns);
-        const uint32_t frames = (c1 - c0) & 0xffffff;
-        if (!(ctl & 1) || !ns || frames < 4 || ht < 100 || vt < 100) { PFBLOG("refresh: OTG0 not running (ctl 0x%x, %u frames), 60 Hz assumed", ctl, frames); return; }
-        uint32_t mhz = (uint32_t)(((uint64_t)frames * 1000000000000ull) / ns);
+        if (!mhz || frames < 4 || ht < 100 || vt < 100) { PFBLOG("refresh: OTG0 not running (ctl 0x%x, %u frames), 60 Hz assumed", ctl, frames); return; }
         static const uint32_t kStd[] = { 48000, 50000, 60000, 75000, 90000, 100000, 120000, 144000, 165000, 240000 };
         for (uint32_t k : kStd) if (mhz > k * 49 / 50 && mhz < k * 51 / 50) { mhz = k; break; }
         if (mhz < 24000 || mhz > 360000) { PFBLOG("refresh: %u mHz measured, out of range - 60 Hz assumed", mhz); return; }
         fRefreshMilliHz = mhz; fHTotal = ht; fVTotal = vt;
         fFrameNs = 1000000000000ull / mhz;
-        PFBLOG("refresh: OTG0 %ux%u totals, %u frames in %llu us -> %u.%03u Hz", ht, vt, frames, ns / 1000, mhz / 1000, mhz % 1000);
+        PFBLOG("refresh: OTG0 %ux%u totals, %u frames, edge to edge -> %u.%03u Hz", ht, vt, frames, mhz / 1000, mhz % 1000);
         // boot-arg phxvbldiv=N (2..4): the panel keeps scanning at its rate, but the VBL timer ticks every Nth refresh
         // and the mode reports rate / N, so WindowServer and the apps render 1/N as many frames (every frame is a
         // full-screen CPU copy here: 120 of them a second at 3840x2400 while a video plays cost a quarter of a core
@@ -410,6 +469,9 @@ public:
     // level 0 is dark, as on a MacBook: AppleBacklightDisplay puts the panel to sleep with brightness 0
     bool backlightWrite(uint32_t level) {
         if (!fMmio) return false;
+#if defined(WJ_RATES)
+        if (fRateBusy) { fBlPend = (int)level; return true; }      // the panel is dark for a rate switch: afterwards
+#endif
         volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
         if (level > kBlMax) level = kBlMax;
         uint64_t frac = (uint64_t)level * 0x10000 / kBlMax;   // 16.16
@@ -489,6 +551,9 @@ public:
     }
     void lidChanged(bool closed) {
         fLidClosed = closed;
+#if defined(WJ_RATES)
+        if(closed) labReturn(); else if(fMenu && fLabCall && !fStopping) labSchedule();
+#endif
         setProperty("PhxLid", ++fLidEvents << 1 | (closed ? 1u : 0u), 32);
         trace("lid", 0x20202020, closed);
         panelOnline();
@@ -524,11 +589,18 @@ public:
     }
     void displayPower(bool on) {
         if (!fBacklight || on != fBlDark) return;
+#if defined(WJ_RATES)
+        if(!on) labReturn();
+#endif
+        if(!on) flipHome(wj::PAsked);
         if (!on && !(backlightRead(&fBlSaved) && backlightWrite(0))) return;
         if (!fBlSaved) fBlSaved = fBlUser ? fBlUser : fBlLastOn;   // already dark (the lid): the level to come back to is the last one above 0
         if (on && fBlUser) fBlSaved = fBlUser;   // not what the firmware left in the PWM over a hibernation
         fBlDark = !on;
         if (on) { scaleCheck(); backlightWrite(fBlSaved); }
+#if defined(WJ_RATES)
+        if(on && fMenu && fLabCall && !fStopping) labSchedule();
+#endif
         fBacklight->setProperty("PhxDark", fBlDark);
         PFBLOG("backlight: display power %s, level %u", on ? "on" : "off", fBlSaved);
     }
@@ -670,19 +742,28 @@ public:
     void scaleCheck() {
         if (fXCur < 0 || !fMmio || !fXLock || !IOLockTryLock(fXLock)) return;
         volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
-        if (fXCur >= 0 && (r[kAddr] != (uint32_t)fXMc || r[0x3aaa] != (kXH[fXCur] << 16 | kXW[fXCur]))) {
+        if (fXCur >= 0 && !fPipeTest && (r[kAddr] != (uint32_t)(fPresent.direct()>=0 ? fPresent.buf[fPresent.direct()] : fXMc) || r[0x3aaa] != (kXH[fXCur] << 16 | kXW[fXCur]))) {
             PFBLOG("scale: pipe 0 lost the %ux%u setup (address 0x%x, viewport 0x%x): programming it again",
                    kXW[fXCur], kXH[fXCur], r[kAddr], r[0x3aaa]);
             // After a hibernation the carve-out holds whatever the firmware left there, not our last frame (the panel
             // showed garbage until WindowServer drew again, 2026-11-25): black until then.
             if (fXMap) xClear(fXCur);
             xProgram(fXCur);
+            fPresent.forget(wj::PLost); fFlipGen++;
         }
         IOLockUnlock(fXLock);
     }
+#include "wj_fb.inc"
+#include "wj_lab.inc"
     IOReturn setScaled(int x) {
         if (!fMmio || fHead || !fXLock) return kIOReturnUnsupported;
         IOLockLock(fXLock);
+        const IOReturn rc = setScaledLocked(x);
+        IOLockUnlock(fXLock);
+        return rc;
+    }
+    IOReturn setScaledLocked(int x, bool prepareOnly=false) {
+        if(x < -1 || x>1) return kIOReturnBadArgument;
         IOReturn ret = kIOReturnSuccess;
         if (x >= 0 && !fXMap) {
             uint64_t phys, mc, size;
@@ -701,28 +782,44 @@ public:
             }
             if (!fXMap && ret == kIOReturnSuccess) { PFBLOG("scale: the buffer would not map"); ret = kIOReturnNoMemory; }
         }
+        if(prepareOnly) return ret;
         if (ret == kIOReturnSuccess && x != fXCur) {
             volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
             if (x >= 0) {
-                if (fXCur < 0) xSave(r);
+                if (fXCur < 0) { xSave(r); flipFixSave(); }
                 xClear(x);   // black until WindowServer's first frame of the new size
             }
             const int was = fXCur;
             fXCur = x;
             xProgram(x);
+            fPresent.forget(wj::PAsked); fFlipGen++; fFlipSkip = 10;
             PFBLOG("scale: %ux%u -> %ux%u on the panel", was >= 0 ? kXW[was] : fWidth, was >= 0 ? kXH[was] : fHeight,
                    x >= 0 ? kXW[x] : fWidth, x >= 0 ? kXH[x] : fHeight);
             setProperty("PhxFBScaledMode", x >= 0 ? kXW[x] : 0, 32);
         }
-        IOLockUnlock(fXLock);
         return ret;
     }
-    IOItemCount getDisplayModeCount() override { return fXModes ? 3 : 1; }
+    // IOFramebuffer sizes its array by the count and then asks for the list; the menu may be switched in between.
+    IOItemCount fListed = 0;
+    IOItemCount getDisplayModeCount() override { return fListed = (fXModes ? 3 : 1)*(fMenu ? 2 : 1); }
     IOReturn getDisplayModes(IODisplayModeID *modes) override {
+        if(!modes) return kIOReturnBadArgument;
         modes[0] = fModeID; if (fXModes) for (int i = 0; i < 2; i++) modes[1 + i] = xModeID(i);
+        const int n=fXModes?3:1;
+        if(int(fListed)>n){ for(int i=0;i<n;++i) modes[n+i]=modes[i]|int(wj::Alt); }
         return kIOReturnSuccess; }
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
         if (!info) return kIOReturnBadArgument;
+        wj::Mode m{};
+        if(labMode(mode,m)){            // both rates of a raster like build 49's one: same flags, no detailed timing, the real rate
+            const uint32_t hz=m.hz==60?wj::Real60:wj::Real120;
+            const IOReturn rc=getInformationForDisplayModeStock(mode&~int(wj::Alt),info);
+            if(rc==kIOReturnSuccess) info->refreshRate=(IOFixed1616)(((uint64_t)hz<<16)/1000);
+            return rc;
+        }
+        return getInformationForDisplayModeStock(mode,info);
+    }
+    IOReturn getInformationForDisplayModeStock(IODisplayModeID mode, IODisplayModeInformation *info) {
         if (const int x = xmode(mode); x >= 0) {
             bzero(info, sizeof(*info));
             info->nominalWidth = kXW[x]; info->nominalHeight = kXH[x];
@@ -742,6 +839,8 @@ public:
     }
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi) override {
+        wj::Mode m{};
+        if(labMode(mode,m)) mode &= ~int(wj::Alt);
         const int x = xmode(mode);
         if ((mode != fModeID && x < 0) || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
         bzero(pi, sizeof(*pi));
@@ -753,14 +852,35 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
-        *mode = fXCur >= 0 ? xModeID(fXCur) : fModeID; *depth = 0; return kIOReturnSuccess; }
-    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { *mode = fModeID; *depth = 0; return kIOReturnSuccess; }
+        if(!mode||!depth) return kIOReturnBadArgument;
+        *mode = (fXCur >= 0 ? xModeID(fXCur) : fModeID) | int(labLowBit()); *depth = 0; return kIOReturnSuccess; }
+    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { if(!mode||!depth) return kIOReturnBadArgument; *mode = fModeID; *depth = 0; return kIOReturnSuccess; }
+#if defined(WJ_RATES)
+    // Every request macOS makes while 60 Hz is allowed in this boot, with the mode before and after it.
+    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
+        const unsigned was = modeNow();
+        const IOReturn rc = setDisplayModeNow(mode, depth);
+        if (fRateGate) labEvent(rc == kIOReturnSuccess ? EvAsked : EvRefused, WNone, was, rc == kIOReturnSuccess ? modeNow() : unsigned(mode));
+        return rc;
+    }
+    IOReturn setDisplayModeNow(IODisplayModeID mode, IOIndex depth) {
+        if (depth != 0) return kIOReturnUnsupported;
+#else
     IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
         if (depth != 0) return kIOReturnUnsupported;
+#endif
+#if defined(WJ_RATES)
+        if(fMenu) {
+            wj::Mode m{};
+            return labMode(mode,m) ? labSet(m) : kIOReturnUnsupportedMode;
+        }
+#endif
         if (const int x = xmode(mode); x >= 0) return setScaled(x);
         if (mode != fModeID) return kIOReturnUnsupported;
         return (fXCur >= 0) ? setScaled(-1) : kIOReturnSuccess; }
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
+        wj::Mode m{};
+        if(labMode(mode,m)) mode &= ~int(wj::Alt);
         if ((mode != fModeID && xmode(mode) < 0) || !info) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;   // no detailed timing: the panel keeps the firmware's
@@ -806,6 +926,10 @@ public:
     // power and connection answers as NullMoth's NMIntelFB/NVRMFB give them: acknowledge at once, never queue on the
     // controller thread (a base-class power change waited 45 s for an acknowledge and froze WindowServer restarts)
     IOReturn setPowerState(unsigned long ordinal, IOService *) override {
+#if defined(WJ_RATES)
+        if(!ordinal) labReturn();
+#endif
+        if(!ordinal) flipHome(wj::PAsked);
         handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
         return kIOPMAckImplied;
     }
@@ -890,7 +1014,7 @@ public:
         default: return IOFramebuffer::getAttributeForConnection(idx, attr, value);
         }
     }
-    IOReturn connectFlags(IOIndex, IODisplayModeID, IOOptionBits *flags) override {
+    IOReturn connectFlags(IOIndex, IODisplayModeID id, IOOptionBits *flags) override {
         if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
         return kIOReturnSuccess;
     }
@@ -946,6 +1070,11 @@ public:
             NVRMVramRequest *r = (NVRMVramRequest *)p1;
             if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
             if (!fSurfMap) return kIOReturnNotReady;
+            if (const int f = fHead ? -1 : fPresent.direct(); f >= 0 && fFlipMap) {   // flips stopped here: this is what the panel scans
+                r->kva = flipKva(f); r->phys = fXCur >= 0 ? fXPhys : fBase; r->pitch = curRow();
+                r->width = curW(); r->height = curH(); r->actualSize = round_page_64((uint64_t)curRow() * curH());
+                return kIOReturnSuccess;
+            }
             if (const int x = fXCur; x >= 0 && fXMap) {   // a scaled mode: the frame goes to the large buffer
                 r->kva = (void *)fXMap->getVirtualAddress();
                 r->phys = fXPhys; r->actualSize = round_page_64((uint64_t)kXW[x] * 4 * kXH[x]);
@@ -1069,6 +1198,72 @@ static bool takeBootArming()
     }
     opts->release();
     return armed && !stuck;
+}
+
+// The same one-boot arming for the lab: `nvram phxlab=wujie-cadence` turns on scan-locked ticks, starting at the stock 60,
+// and makes the cadence and flip commands available in the next boot only. The variable is gone before anything is tried, so whatever
+// happens, the boot after that one behaves like the stock driver. No boot-args, EFI or USB stick involved.
+// 0 nothing usable, 1 the desktop cadence, 2 the display rates (only a build that has them)
+static int takeLabArming()
+{
+    static const char *const kWords[] = { "wujie-cadence", "wujie-rates" };
+    IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opts) return 0;
+    OSObject *o = opts->copyProperty("phxlab");
+    if (!o) { opts->release(); return 0; }
+    int ok = 0;
+    for (int k = 0; k < 2 && !ok; k++) {
+    const char *const kWord = kWords[k]; const unsigned kLen = k ? sizeof "wujie-rates" - 1 : sizeof "wujie-cadence" - 1; bool is = false;
+    if (!strncmp(o->getMetaClass()->getClassName(), "OSString", 9)) is = static_cast<OSString *>(o)->isEqualTo(kWord);
+    else if (OSData *d = OSDynamicCast(OSData, o)) {
+        unsigned n = d->getLength(); const char *c = (const char *)d->getBytesNoCopy();
+        while (n && !c[n - 1]) n--;
+        is = n == kLen;
+        for (unsigned i = 0; is && i < n; i++) is = c[i] == kWord[i];
+    }
+    if (is) ok = k + 1;
+    }
+    o->release();
+    opts->removeProperty("phxlab");
+    if (OSString *why = OSString::withCString("phxlab")) { opts->setProperty("IONVRAM-FORCESYNCNOW-PROPERTY", why); why->release(); }
+    o = opts->copyProperty("phxlab");
+    if (o) { ok = 0; o->release(); }           // it would arm every boot: refuse
+    opts->release();
+    PFBLOG("NVRAM phxlab taken: %s", ok ? "armed for this boot" : "not usable, ignored");
+    return ok;
+}
+
+// NVRAM "phx-rates" (wj_boot.h). Read: bytes copied, 0 without the variable, -1 without NVRAM or for anything else than text.
+[[maybe_unused]] static int ratesRead(char *out, unsigned size)
+{
+    IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opts) return -1;
+    int n = 0;
+    if (OSObject *o = opts->copyProperty("phx-rates")) {
+        n = -1;
+        if (!strncmp(o->getMetaClass()->getClassName(), "OSString", 9)) {
+            const OSString *t = static_cast<OSString *>(o);
+            if (t->getLength() <= size) { n = (int)t->getLength(); memcpy(out, t->getCStringNoCopy(), (size_t)n); }
+        } else if (OSData *d = OSDynamicCast(OSData, o)) {
+            if (d->getLength() <= size) { n = (int)d->getLength(); memcpy(out, d->getBytesNoCopy(), (size_t)n); }
+        }
+        o->release();
+    }
+    opts->release();
+    return n;
+}
+// "" takes the variable away. True only if NVRAM reads back what was asked for.
+[[maybe_unused]] static bool ratesWrite(const char *word)
+{
+    IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opts) return false;
+    unsigned n = 0; while (word[n]) n++;
+    if (!n) opts->removeProperty("phx-rates");
+    else if (OSData *d = OSData::withBytes(word, n)) { opts->setProperty("phx-rates", d); d->release(); }
+    if (OSString *why = OSString::withCString("phx-rates")) { opts->setProperty("IONVRAM-FORCESYNCNOW-PROPERTY", why); why->release(); }
+    opts->release();
+    char now[16] = {};
+    return ratesRead(now, sizeof now) == (int)n && !strncmp(now, word, n);
 }
 
 static PhxAMDFB *gFbSelf[1 + kPhxExtHeads];
@@ -1202,7 +1397,13 @@ bool PhxAMDFB::start(IOService *provider)
     if (!fXLock) fXModes = false;
     setProperty("PhxFBHiResModeFlag", fHiRes);
     PFBLOG("HiRes (HiDPI) mode flag %s for %ux%u", fHiRes ? "on" : "off (-phxhidpioff)", fWidth, fHeight);
+    labSetup();
     if (!IOFramebuffer::start(provider)) {
+#if defined(WJ_RATES)
+        if(fLabCall){thread_call_free(fLabCall); fLabCall=nullptr;}
+#endif
+        __atomic_store_n(&gWJBurst,false,__ATOMIC_RELEASE);
+        labRelease();
         if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
         OSSafeReleaseNULL(fMmio); OSSafeReleaseNULL(fSurfMap); return false; }
     fVa = IORangeAllocator::withRange(kVaSize - 1, PAGE_SIZE, 0, IORangeAllocator::kLocking);
@@ -1214,6 +1415,8 @@ bool PhxAMDFB::start(IOService *provider)
     setProperty("DisplayGammaEntryCount", 256ull, 32);
     setProperty("DisplayGammaEntrySize", 1ull, 32);
     measureRefresh();
+    cadenceStart();
+    __atomic_store_n(&gWJPace,fPace,__ATOMIC_RELEASE);
     publishMode();
     fVblTimer = thread_call_allocate(vblFire, this);
     vblStart();
@@ -1257,6 +1460,48 @@ static int sysctl_fbwake SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_wake, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_fbwake, "I",
             "write 1 after a system wake, once the GPU is up again: lets WindowServer back into the framebuffer");
 
+static int sysctl_phx_flip SYSCTL_HANDLER_ARGS {
+    PhxAMDFB *fb=gPhxPanel;
+    int v=fb?fb->flipIsOn():0;
+    if(req->newptr && req->newlen!=sizeof v) return EINVAL;
+    const int err=sysctl_handle_int(oidp,&v,0,req);
+    if(err||!req->newptr) return err;
+    return fb?fb->flipCommand(v):ENXIO;
+}
+static int sysctl_phx_cadence SYSCTL_HANDLER_ARGS {
+    PhxAMDFB *fb=gPhxPanel;
+    int v=fb?fb->cadenceNow():0;
+    if(req->newptr && req->newlen!=sizeof v) return EINVAL;
+    const int err=sysctl_handle_int(oidp,&v,0,req);
+    if(err||!req->newptr) return err;
+    return fb?fb->cadenceCommand(v):ENXIO;
+}
+static int sysctl_phx_scan SYSCTL_HANDLER_ARGS {
+    PhxAMDFB *fb=gPhxPanel;
+    if(arg2){ if(req->newptr) return EPERM; return !fb?ENXIO:arg2==1?fb->scanRead(req):fb->statsRead(req); }
+    int v=0;
+    if(req->newptr && req->newlen!=sizeof v) return EINVAL;
+    const int err=sysctl_handle_int(oidp,&v,0,req);
+    if(err||!req->newptr) return err;
+    return fb?fb->scanCommand(v):ENXIO;
+}
+// nvrm-accel.cpp: head 0 only, fb is a framebuffer the accelerator holds
+int wjFlipBegin(IOService *fb,uint32_t w,uint32_t h,void **kva,uint32_t *pitch,int *slot,uint32_t *gen) {
+    PhxAMDFB *p=OSDynamicCast(PhxAMDFB,fb);
+    return p?p->flipBegin(w,h,kva,pitch,slot,gen):0;
+}
+bool wjFlipEnd(IOService *fb,int slot,uint32_t gen) { PhxAMDFB *p=OSDynamicCast(PhxAMDFB,fb); return p&&p->flipEnd(slot,gen); }
+bool wjFlipDone(IOService *fb) { PhxAMDFB *p=OSDynamicCast(PhxAMDFB,fb); return !p||p->flipDone(); }
+#if defined(WJ_RATES)
+static int sysctl_phx_rates SYSCTL_HANDLER_ARGS {
+    int v=0;
+    if(req->newptr && req->newlen!=sizeof v) return EINVAL;
+    const int err=sysctl_handle_int(oidp,&v,0,req);
+    if(err||!req->newptr) return err;
+    PhxAMDFB *fb=gPhxPanel;
+    return fb?fb->labCommand(v):ENXIO;
+}
+#endif
 static int sysctl_fblid SYSCTL_HANDLER_ARGS {
     int v = -1;
     int err = sysctl_handle_int(oidp, &v, 0, req);
@@ -1322,12 +1567,27 @@ void PhxAMDFB::stop(IOService *provider)
         phxAgdcRemove();
         if (gAliasSysctl) { for (auto *o : kFbOids) sysctl_unregister_oid(o); gAliasSysctl = false; }
     }
+    if(!fHead){
+        __atomic_store_n(&gWJPace,false,__ATOMIC_RELEASE);
+        __atomic_store_n(&gWJBurst,false,__ATOMIC_RELEASE);
+#if defined(WJ_RATES)
+        if(fLabCall){
+            thread_call_cancel(fLabCall);
+            while(!thread_call_free(fLabCall)){thread_call_cancel(fLabCall);IOSleep(5);}
+            fLabCall=nullptr;
+        }
+        labReturn();
+#endif
+        labRelease();
+        fFlipOn=false; flipHome(wj::PAsked);
+    }
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
     if (fBlSaveCall) { thread_call_cancel(fBlSaveCall); while (!thread_call_free(fBlSaveCall)) { thread_call_cancel(fBlSaveCall); IOSleep(5); } fBlSaveCall = nullptr; }
     gPhxFrameAbs[fHead] = 0;
     if (fBacklight) { fBacklight->terminate(); OSSafeReleaseNULL(fBacklight); }
     if (fXCur >= 0 && fMmio) { fXCur = -1; xProgram(-1); }   // the firmware's native scan-out back before the buffer goes
     OSSafeReleaseNULL(fXMap);
+    OSSafeReleaseNULL(fFlipMap);
     if (fXLock) { IOLockFree(fXLock); fXLock = nullptr; }
     OSSafeReleaseNULL(fMmio);
     OSSafeReleaseNULL(fAliasMap);
